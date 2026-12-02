@@ -1,0 +1,16 @@
+TRT-101401-EntropyCalibration2
+input: 3c817c32
+/Constant_10_output_0_output: 3b6a9de7
+/conv1/Conv_output_0: 3d46bcee
+/lrelu2/LeakyRelu_output_0: 3cac43ff
+output: 3e295e06
+/Slice_output_0: 3db1a8e4
+/Clip_output_0: 3c010a14
+/lrelu1/LeakyRelu_output_0: 3c526012
+/Slice_2_output_0: 3b81e3c8
+ONNXTRT_Broadcast_output: 3b6a9de7
+/Slice_1_output_0: 3add20cb
+/conv2/Conv_output_0: 3d46a737
+/Concat_output_0: 3b81e3c8
+/Pow_output_0: 3c010a14
+/Mul_output_0: 3cd125d4

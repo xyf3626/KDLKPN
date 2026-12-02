@@ -1,0 +1,2 @@
+D:\Unity\RaytracingDenoiser\Packages\com.unity.render-pipelines.high-definition@14.0.12\Runtime\RenderPipeline\Raytracing\Shaders\Denoising\ReflectionDenoiser.compute
+D:\Unity\RaytracingDenoiser\Packages\com.unity.render-pipelines.high-definition@14.0.12\Runtime\RenderPipeline\Raytracing\HDReflectionDenoiser.cs

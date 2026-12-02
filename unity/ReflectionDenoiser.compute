@@ -1,0 +1,970 @@
+#pragma only_renderers d3d11 xboxseries ps5
+#pragma kernel ReflectionResolveFullRes_GGX_UE
+#pragma kernel TemporalAccumulationFullRes_GGX_UE
+#pragma kernel CopyHistory_UE
+#pragma kernel BilateralFilter_FR_GGX_UE
+#pragma kernel SuperSample SuperSample=SuperSample
+//add
+// 添加新的Kernel
+#pragma kernel ComputeSpatioTemporalMask
+//#pragma kernel ClearTimestampBuffer
+
+//#pragma enable_d3d11_debug_symbols
+#define PLTF_PC
+//#pragma use_dxc
+#define LOBE_REFDIR 0
+
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
+#include "Packages/com.unity.render-pipelines.high-definition/Runtime/ShaderLibrary/ShaderVariables.hlsl"
+#include "Packages/com.unity.render-pipelines.high-definition/Runtime/Material/NormalBuffer.hlsl"
+#include "Packages/com.unity.render-pipelines.high-definition/Runtime/RenderPipeline/Raytracing/Shaders/RaytracingSampling.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Color.hlsl"
+#include "Packages/com.unity.render-pipelines.high-definition/Runtime/Material/Builtin/BuiltinData.hlsl"
+#include "Packages/com.unity.render-pipelines.high-definition/Runtime/PostProcessing/Shaders/TemporalAntialiasing.hlsl"
+#define BILATERAL_ROUGHNESS
+#include "Packages/com.unity.render-pipelines.high-definition/Runtime/RenderPipeline/Raytracing/Shaders/Denoising/BilateralFilter.hlsl"
+#include "Packages/com.unity.render-pipelines.high-definition/Runtime/RenderPipeline/Raytracing/Shaders/Denoising/DenoisingUtils.hlsl"
+#include "Packages/com.unity.render-pipelines.high-definition/Runtime/RenderPipeline/Raytracing/Shaders/ShaderVariablesRaytracing.cs.hlsl"
+#include "Packages/com.unity.render-pipelines.high-definition/Runtime/RenderPipeline/Raytracing/Shaders/RayTracingCommon.hlsl"
+
+//TODO
+#define UNITY2023 0
+#define DEFAULT_PROCESS 0
+#define CUSTOM_PROCESS 1
+// Tile size of this compute
+#define REFLECTION_FILTER_TILE_SIZE 8
+#define MAX_NORMAL_DIFFERENCE 0.65
+#define CLAMP_MAX       65472.0 // HALF_MAX minus one (2 - 2^-9) * 2^15
+
+// Threshold at which we go from accumulation to clampiong
+#define ROUGHNESS_ACCUMULATION_THRESHOLD 0.5
+//SAMPLER(s_linear_clamp_sampler);
+
+// Input textures
+TEXTURE2D_X(_DenoiseInputTexture);
+TEXTURE2D_X(_HistoryBuffer);
+TEXTURE2D_X(_HistoryDepthTexture);
+TEXTURE2D_X(_HistoryNormalTexture);
+// Value that tells us if the current history should be discarded based on scene-level data
+float _HistoryValidity;
+float _MaxTemporalSampleCount;
+
+float _Debug_TemporalConfidence;
+float _Debug_TemopralAlpha;
+float _Debug_TemporalReconstruction;
+
+// Current inverse resolution of the history buffer
+float2 _HistoryBufferSize;
+// Resolution at which the effect is rendered (Half the _Screensize if half res)
+float4 _CurrentEffectResolution;
+float _PixelSpreadAngleTangent;
+int _AffectSmoothSurfaces;
+int _SingleReflectionBounce;
+// Contains history buffer size in xy and the uv scale in zw
+float4 _HistorySizeAndScale;
+int _EnableResolve;
+int SpecularTrace;
+float _ReflectMinRoughness;
+
+// Output texture
+//RWTexture2D<float4> _RWResolvedSpecularLightingBuffer;
+RW_TEXTURE2D_X(float4,_RWResolvedSpecularLightingBuffer);
+
+
+RW_TEXTURE2D_X(float4,_TAAConfidence);
+
+RW_TEXTURE2D_X(uint,_NormalAndRoughness);
+
+
+uint EncodeNR(float4 nr)
+{
+    float3 n = nr.xyz;
+    float r = nr.w;
+    uint roughness = r * 2.5 * 255.0f + 0.5;
+    
+    n /= (abs(n.x) + abs(n.y) + abs(n.z));
+    float2 enc = n.xy;
+    if (n.z < 0)
+        enc = (1.0 - abs(enc.yx)) * (enc.xy >= 0.0 ? 1.0 : -1.0);
+
+    enc = enc * 0.5 + 0.5;
+    uint x12 = (uint) (enc.x * 4095.0 + 0.5);
+    uint y12 = (uint) (enc.y * 4095.0 + 0.5);
+    
+    uint normal = (y12 << 12) | x12;
+    uint feature = (roughness << 24) | normal;
+    return feature;
+}
+float4 DecodeNR(uint feature)
+{
+    uint rough8 = (feature >> 24) & 0xFF;
+    uint normal24 = feature & 0xFFFFFF;
+    
+    float r = rough8 / 255.0 * 0.4;
+    uint x12 = normal24 & 0xFFF;
+    uint y12 = (normal24 >> 12) & 0xFFF;
+    
+    float2 f;
+    f.x = x12 / 4095.0f * 2.0f - 1.0f;
+    f.y = y12 / 4095.0f * 2.0f - 1.0f;
+    
+    float3 n = float3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+    float t = clamp(-n.z, 0.0, 1.0);
+    n.xy += (n.xy >= 0.0 ? -t : t);
+    n = normalize(n);
+    
+    return float4(n, r);
+}
+
+float HitDistanceAttenuation(float linearRoughness, float cameraDistance, float hitDistance)
+{
+    float K = 0.5;
+    float f = hitDistance / (hitDistance + cameraDistance);
+    return lerp(K * linearRoughness, 1.0, f);
+}
+
+
+void TransparentData(inout float DeviceZ, inout float3 WorldNormal, inout float TopLayerRoughness, uint2 geometryCoord)
+{
+    NormalData normalData;
+    DecodeFromNormalBuffer(geometryCoord, normalData);
+    DeviceZ = LOAD_TEXTURE2D_X(_DepthTexture, geometryCoord).x;
+    
+    TopLayerRoughness = normalData.perceptualRoughness;
+    WorldNormal = normalData.normalWS;
+}
+
+uint2 GetGeometryCoord(uint2 coord, float4 screenSize, float downSampleFactor)
+{
+    uint2 geometryCoord = (coord + float2(0.5, 0.5)) * _DownSampleFactor;
+    return geometryCoord;
+}
+
+
+[numthreads(REFLECTION_FILTER_TILE_SIZE, REFLECTION_FILTER_TILE_SIZE, 1)]
+void ReflectionResolveFullRes_GGX_UE(uint3 dispatchThreadId : SV_DispatchThreadID, uint2 groupThreadId : SV_GroupThreadID, uint2 groupId : SV_GroupID)
+{
+    
+    const uint2 currentCoord = dispatchThreadId.xy;
+    float2 currentInvRes = _ScreenSize.zw * _DownSampleFactor;
+    const uint2 currentRes = _ScreenSize / _DownSampleFactor;
+    
+    float2 currentUV = float2(float2(currentCoord) + float2(0.5, 0.5)) * currentInvRes;
+    uint2 geometryCoord = currentCoord;
+    
+    //Transparent
+    float3 WorldNormal;
+    float TopLayerRoughness;
+    float roughness;
+    float DeviceZ = 0;
+    TransparentData(DeviceZ, WorldNormal, TopLayerRoughness, geometryCoord);
+
+    roughness = PerceptualRoughnessToRoughness(TopLayerRoughness);
+    
+    
+    float3 ReflectionLighting = INVALID_LIGHTING;
+    float MinRayHitT = 0.0f; //FLOAT_32_MAX;
+    float4 SpecularLightingResult = LOAD_TEXTURE2D_X(_SpecularLightingBuffer, currentCoord);
+#ifndef ENABLE_REFLECTION_MERGE
+    float BlendParamSum = SpecularLightingResult.w;
+#endif
+    float4 dirGenInfo = LOAD_TEXTURE2D_X(_RaytracingDirectionBuffer, currentCoord);
+    if (dirGenInfo.w > 0.0f)
+    {
+        ReflectionLighting = 0.0f;
+        float WeightSum = 0.0f;
+
+        ReflectionLighting = TonemapLighting(SpecularLightingResult.xyz);
+    
+        MinRayHitT = UNITY_TO_UE_COORD_UNITS_TRANS * SpecularLightingResult.w;
+        bool bHit = !(MinRayHitT == 0.0f); //
+    
+        WeightSum += 1.0f;
+        //float SpatialReconstructionKernelRadius = 8.0f; //UE default
+        float KernelRadiusInPixels = 1.0f * _SpatialReconstructionKernelRadius * saturate(TopLayerRoughness * 8.0f);
+
+
+		// Skip reconstruction on mirror reflections
+        if (KernelRadiusInPixels > 1)
+        {
+        
+            uint2 RandomSeed = Rand3DPCG16(int3(currentCoord, _ReflectionsStateFrameIndex)).xy;
+        
+            PositionInputs posInputs = GetPositionInput(geometryCoord, _ScreenSize.zw, DeviceZ, relative_gpuNonJitteredVP_inverse, GetWorldToViewMatrix());
+            const float3 TranslatedWorldPosition = UNITY_TO_UE_COORD_UNITS_TRANS * (posInputs.positionWS);
+            const float3 V = -normalize(TranslatedWorldPosition); //TranslatedWorldCameraOrigin
+            const float3x3 TangentBasis = GetTangentBasis(WorldNormal);
+            const float3 TangentV = mul(TangentBasis, V);
+
+            const bool bHasAnisotropy = false; //HasAnisotropy(Material);
+            float SpatialReconstructionRoughnessScale = 1.0f; //UE default
+            const float EffectiveRoughness = clamp(TopLayerRoughness * SpatialReconstructionRoughnessScale, 0.0f, 1.0f);
+            float2 ax_ay = Pow2(EffectiveRoughness).xx;
+        //if (bHasAnisotropy)
+        //{
+        //    GetAnisotropicRoughness(ax_ay.x, Material.Anisotropy, ax_ay.x, ax_ay.y);
+        //}
+            const float a2 = ax_ay.x * ax_ay.y;
+
+            float2 KernelDiameter = KernelRadiusInPixels / _DownSampleFactor;
+            float2 KernelMajorAxis = float2(KernelDiameter.x, 0);
+            float2 KernelMinorAxis = float2(0, KernelDiameter.y);
+
+        //if (bHasAnisotropy)
+        //{
+		//			// Scale filtering kernel based on the anisotropy scaling
+        //    KernelDiameter.x = max(KernelDiameter.x * (1.0 + Material.Anisotropy), DOWNSAMPLE_FACTOR);
+        //    KernelDiameter.y = max(KernelDiameter.y * (1.0 - Material.Anisotropy), DOWNSAMPLE_FACTOR);
+        //
+		//			// Orient filtering kernel along the projected major/minor axis
+        //    float4 ProjX = mul(float4(TranslatedWorldPosition + TangentBasis[0], 1), View.TranslatedWorldToClip);
+        //    float4 ProjY = mul(float4(TranslatedWorldPosition + TangentBasis[1], 1), View.TranslatedWorldToClip);
+        //    ProjX /= ProjX.w;
+        //    ProjY /= ProjY.w;
+        //    ProjX.xy = ProjX.xy * float2(0.5f, -0.5f) + 0.5f;
+        //    ProjY.xy = ProjY.xy * float2(0.5f, -0.5f) + 0.5f;
+        //
+        //    KernelMajorAxis = KernelDiameter.x * normalize(ProjX.xy * View.ViewSizeAndInvSize.xy - (Coord.SvPosition + 0.5f));
+        //    KernelMinorAxis = KernelDiameter.y * normalize(ProjY.xy * View.ViewSizeAndInvSize.xy - (Coord.SvPosition + 0.5f));
+        //}
+
+            float CenterRayHitT = MinRayHitT;
+
+
+            float3 NeighborSpecular = 0;
+#ifndef ENABLE_REFLECTION_MERGE
+            float NeighborBlendParamSum = 0;
+#endif
+            float NeighborSpecularWeightSum = 0.0f;
+            uint NumSpatialReconstructionSamples = _ResolveSamplenum; //UE default
+            
+            for (uint NeighborIndex = 0; NeighborIndex < NumSpatialReconstructionSamples; ++NeighborIndex)
+            {
+                float2 NeighborOffsetInRect = Hammersley16(NeighborIndex, NumSpatialReconstructionSamples, RandomSeed);
+                float2 NeighborOffset = UniformSampleDiskConcentric(NeighborOffsetInRect);
+            //float2 NeighborOffset = saturate(NeighborOffsetInRect);
+                NeighborOffset = NeighborOffset.x * KernelMajorAxis + NeighborOffset.y * KernelMinorAxis;
+                
+                float2 NeighborUV = float2(float2(currentCoord) + NeighborOffset + float2(0.5, 0.5)) * currentInvRes;
+ 
+                int2 NeighborTracingCoord = NeighborUV * currentRes;
+                int2 NeighborGeometryCoord = NeighborUV * _ScreenSize.xy;
+                
+                
+                float NeighborDeviceZ = 0;
+                float3 normal;
+                float NeighborRoughness;
+                TransparentData(NeighborDeviceZ, normal, NeighborRoughness, NeighborGeometryCoord);
+                
+                float Nroughness = PerceptualRoughnessToRoughness(NeighborRoughness);
+                
+                if (all(NeighborTracingCoord >= 0 && NeighborTracingCoord < currentRes))
+                {
+                    float4 NeighborSpecularLightingResult = LOAD_TEXTURE2D_X(_SpecularLightingBuffer, NeighborTracingCoord);
+#ifndef ENABLE_REFLECTION_MERGE
+                    float NeighborBlendParam = NeighborSpecularLightingResult.w;
+#endif
+                    if (dirGenInfo.w > 0.0f)
+                    {
+                        
+                        PositionInputs NeighborposInputs = GetPositionInput(NeighborGeometryCoord, _ScreenSize.zw, NeighborDeviceZ, relative_gpuNonJitteredVP_inverse, GetWorldToViewMatrix());
+                        float3 NeighborTranslatedWorldPosition = UNITY_TO_UE_COORD_UNITS_TRANS * (NeighborposInputs.positionWS);
+                        
+                        float TraceHitDistance = UNITY_TO_UE_COORD_UNITS_TRANS * NeighborSpecularLightingResult.w;
+                        bool bHit = IsLightingValid(NeighborSpecularLightingResult.xyz);
+						// Clamp to center distance - preserves contacts and prevents a bias toward trace that hit the background
+                        TraceHitDistance = min(TraceHitDistance, CenterRayHitT);
+                    
+                        float4 RaytracingDirectionData = LOAD_TEXTURE2D_X(_RaytracingDirectionBuffer, NeighborTracingCoord);
+                        float3 Direction = RaytracingDirectionData.xyz;
+                        float3 NeighborHitPosition = NeighborTranslatedWorldPosition + Direction * TraceHitDistance;
+                        float DistanceToNeighborHit = length(NeighborHitPosition - TranslatedWorldPosition);
+                        float3 DirectionToNeighborHit = Direction;
+
+                        if (DistanceToNeighborHit > 0)
+                        {
+                            DirectionToNeighborHit = (NeighborHitPosition - TranslatedWorldPosition) / DistanceToNeighborHit;
+                        }
+                        float3 TangentH = mul(TangentBasis, normalize(V + DirectionToNeighborHit));
+
+					// Re-weight neighbor ray by the ratio of our PDF to neighbor PDF
+                        float NewPDF = 1.0f;
+                        const static float MinReflectionConeAngle = 0.00001f; //UE global variable
+                    //if (bHasAnisotropy)
+                    //{
+                    //    NewPDF = min(VisibleGGXPDF_aniso(TangentV, TangentH, ax_ay), 1.0f / MinReflectionConeAngle);
+                    //}
+                    //else
+                    //{
+                    //    NewPDF = min(VisibleGGXPDF(TangentV, TangentH, a2), 1.0f / MinReflectionConeAngle);
+                    //}
+                        NewPDF = min(VisibleGGXPDF_aniso(TangentV, TangentH, float2(roughness, roughness)), 1.0f / MinReflectionConeAngle);
+                    //NewPDF = min(VisibleGGXPDF(TangentV, TangentH, a2), 1.0f / MinReflectionConeAngle);
+                        float SampleWeight = saturate(NewPDF * RaytracingDirectionData.w);
+
+
+                        if (SampleWeight > 1e-6)
+                        {
+                            float3 SampleRadiance = TonemapLighting(NeighborSpecularLightingResult.xyz);
+                            NeighborSpecular += SampleRadiance * SampleWeight;
+#ifndef ENABLE_REFLECTION_MERGE
+                            NeighborBlendParamSum += NeighborBlendParam * SampleWeight;
+#endif
+                            NeighborSpecularWeightSum += SampleWeight;
+                            MinRayHitT = min(MinRayHitT, TraceHitDistance);
+                        }
+                    }
+                }
+            }
+
+		// Re-weight neighborhood if we didn't find any good samples
+        //if (NeighborSpecularWeightSum > 1e-6 && SpatialReconstructionMinWeight > NeighborSpecularWeightSum)
+        //{
+        //    NeighborSpecular = (NeighborSpecular / NeighborSpecularWeightSum) * SpatialReconstructionMinWeight;
+        //    NeighborSpecularWeightSum = SpatialReconstructionMinWeight;
+        //}
+		    		
+            ReflectionLighting += NeighborSpecular;
+#ifndef ENABLE_REFLECTION_MERGE
+            BlendParamSum += NeighborBlendParamSum;
+#endif
+            WeightSum += NeighborSpecularWeightSum;
+        }
+
+
+        if (WeightSum > 1e-6)
+        {
+            ReflectionLighting = ReflectionLighting / WeightSum;
+#ifndef ENABLE_REFLECTION_MERGE
+            BlendParamSum = BlendParamSum / WeightSum;
+#endif
+        }
+        ReflectionLighting = InverseTonemapLighting(ReflectionLighting);
+
+    }
+    else if (dirGenInfo.w > -0.5f)
+    {
+        ReflectionLighting = SpecularLightingResult.xyz;
+    }
+    _RWResolvedSpecularLightingBuffer[COORD_TEXTURE2D_X(currentCoord)] = float4(ReflectionLighting, SpecularLightingResult.w); //MinRayHitT * 0.01f); SpecularLightingResult.w
+#ifndef ENABLE_REFLECTION_MERGE
+    _BlendParamsBufferRW[COORD_TEXTURE2D_X(currentCoord)] = BlendParamSum;
+#endif
+    
+}
+
+
+[numthreads(REFLECTION_FILTER_TILE_SIZE, REFLECTION_FILTER_TILE_SIZE, 1)]
+void TemporalAccumulationFullRes_GGX_UE(uint3 dispatchThreadId : SV_DispatchThreadID, uint2 groupThreadId : SV_GroupThreadID, uint2 groupId : SV_GroupID)
+{
+    
+    const uint2 currentCoord = dispatchThreadId.xy;
+    float2 currentInvRes = _ScreenSize.zw * _DownSampleFactor;
+    const uint2 currentRes = _ScreenSize / _DownSampleFactor;
+    float2 currentUV = float2(float2(currentCoord) + float2(0.5, 0.5)) * currentInvRes;
+    uint2 geometryCoord = currentCoord;
+    float2 invScreenSize = _ScreenSize.zw;
+    float extraFilter = false;
+
+    if (currentCoord.x < 0 || currentCoord.x >= currentRes.x || currentCoord.y < 0 || currentCoord.y >= currentRes.y)
+        return;
+
+    float3 WorldNormal;
+    float TopLayerRoughness;
+    float DeviceZ = 0;
+    TransparentData(DeviceZ, WorldNormal, TopLayerRoughness, geometryCoord);
+    
+    const float SceneDepth = ConvertFromDeviceZ(DeviceZ);
+    
+    float4 dirGenInfo = LOAD_TEXTURE2D_X(_RaytracingDirectionBuffer, currentCoord);
+    float4 SpecularLightingResult = LOAD_TEXTURE2D_X(_SpecularLightingBuffer, currentCoord);
+    float3 SpecularLighting = SpecularLightingResult.xyz;
+    
+    if (dirGenInfo.w == 0.0f)
+    {
+        _SpecularAndSecondMomentBufferRW[COORD_TEXTURE2D_X(currentCoord)] = float4(SpecularLighting, SpecularLightingResult.w);
+        _NumFramesAccumulatedBufferRW[COORD_TEXTURE2D_X(currentCoord)] = 0.0f;
+        return;
+    }
+    
+#ifndef ENABLE_REFLECTION_MERGE
+    float BlendParam = SpecularLightingResult.w;
+    if (_EnableResolve)
+    {
+        BlendParam = LOAD_TEXTURE2D_X(_BlendParamsBufferRW, currentCoord);
+    }
+#endif
+    //SharedResolvedSpecularYCoCg[groupThreadId.x + SHARED_TILE_BORDER][groupThreadId.y + SHARED_TILE_BORDER];
+    //LOAD_TEXTURE2D_X(_SpecularLightingBuffer, currentCoord).xyz;
+    float SpecularSecondMoment = 0.0f;
+    
+    SpecularLighting = RGBToDenoiserSpace(SpecularLighting);
+    if (IsLightingValid(SpecularLighting))
+    {
+        //SpecularLighting = LumenYCoCgToRGB(SpecularLighting);
+        SpecularSecondMoment = Pow2(Luminance(SpecularLighting));
+    }
+
+    float NumFramesAccumulated = 0.0f;
+    float MaxFramesAccumulated = _TemporalMaxFramesAccumulated;
+    
+    if (IsLightingValid(SpecularLighting))
+    {
+        float2 ScreenPosition = (currentUV - float2(0.5f, 0.5f)) / float2(0.5f, -0.5f);
+        //float2 ScreenPosition = (ScreenUV - _View_ScreenPositionScaleBias.wz) / _View_ScreenPositionScaleBias.xy;
+        float2 Velocity = float2(0, 0);
+        DecodeMotionVector(LOAD_TEXTURE2D_X(_CameraMotionVectorsTexture, geometryCoord), Velocity);
+        Velocity = Velocity / _DownSampleFactor;
+
+        float ReflectionHitDistance = UNITY_TO_UE_COORD_UNITS_TRANS * LOAD_TEXTURE2D_X(_SpecularLightingBuffer, currentCoord).w; //TODO: UE
+        float ReflectionHitDeviceZ = ConvertToDeviceZ(SceneDepth + ReflectionHitDistance); //TODO: UE
+
+        PositionInputs posInputs = GetPositionInput(geometryCoord, _ScreenSize.zw, DeviceZ, relative_gpuNonJitteredVP_inverse, GetWorldToViewMatrix());
+        const float3 TranslatedWorldPosition = UNITY_TO_UE_COORD_UNITS_TRANS * (posInputs.positionWS);
+        const float Noise = InterleavedGradientNoise(currentCoord.xy, _ReflectionsStateFrameIndexMod8);
+
+        bool bPreferredHistoryFailed = false;
+        FLightingHistory LightingHistory;
+        LightingHistory.bValid = false;
+        float SpecularDominantDirFactor = GetSpecularDominantDirFactor(TopLayerRoughness);
+        if (SpecularDominantDirFactor >= 0.5f)
+        {
+	        // Lighting history based on the reprojected ray hit
+
+            LightingHistory = GetLightingHistory(ScreenPosition, DeviceZ, ReflectionHitDeviceZ, Velocity, true, TranslatedWorldPosition, WorldNormal, TopLayerRoughness, Noise);
+            
+            if (!LightingHistory.bValid)
+            {
+                bPreferredHistoryFailed = true;
+            }
+        }
+
+        if (!LightingHistory.bValid)
+        {
+	        // Lighting history based on the reprojected surface point
+            LightingHistory = GetLightingHistory(ScreenPosition, DeviceZ, DeviceZ, Velocity, false, TranslatedWorldPosition, WorldNormal, TopLayerRoughness, Noise);
+
+        }
+        
+        if (_DownSampleFactor == 1)
+        {
+            MaxFramesAccumulated = lerp(2, MaxFramesAccumulated, saturate(TopLayerRoughness / 0.05f));
+        }
+        
+        if (LightingHistory.bValid)
+        {
+	        // Reproject and rescale normalized NumFramesAccumulated
+            float NumFramesAccumulatedHistory = 0.0f;
+	        // NumFramesAccumulatedHistory = UnpackNumFramesAccumulated(
+		    //     dot(NumFramesAccumulatedHistoryTexture.GatherRed(GlobalPointClampedSampler, LightingHistory.GatherUV), LightingHistory.GatherWeights));
+
+            float4 GatherFrames = GATHER_RED_TEXTURE2D_X(_NumFramesAccumulatedBuffer, sampler_PointClamp, LightingHistory.GatherUV.xy).wzxy;
+            NumFramesAccumulatedHistory = dot(GatherFrames, LightingHistory.GatherWeights);
+            NumFramesAccumulated = NumFramesAccumulatedHistory / dot(LightingHistory.GatherWeights, 1.0f);
+
+#ifndef ENABLE_REFLECTION_MERGE
+            float4 GatherBlendParams = GATHER_RED_TEXTURE2D_X(_HistoryBlendParamsBuffer, sampler_PointClamp, LightingHistory.GatherUV.xy).wzxy;
+            float BlendParamsAccumulatedHistory = dot(GatherBlendParams, LightingHistory.GatherWeights);
+            float BlendParamsAccumulated = BlendParamsAccumulatedHistory / dot(LightingHistory.GatherWeights, 1.0f);
+#endif
+
+            float Confidence = 1.0f;
+
+	        // Speedup accumulation based on the mismatch between current and reprojected lobe
+	        // #lumen_todo: figure out how to detect lobe mismatches without adding noise
+
+            
+            bool bReconstructedSample = false;
+            if (_DownSampleFactor > 1)
+            {
+                
+                if (!all(currentCoord % 2 == GetScreenTileJitter()))
+                {
+                    bReconstructedSample = true;
+                }
+            }
+            
+            float3 HistoryLighting = LumenRGBToYCoCg(LightingHistory.Specular);
+            _SpecularLightHistoryRW[COORD_TEXTURE2D_X(currentCoord)] = float4(DenoiserSpaceToRGB(HistoryLighting), 1.0);
+            FNeighborhood SpecularNeighborhood = GetNeighborhood(dispatchThreadId, SpecularLighting, SceneDepth);
+		    // Neighborhood without a center sample isn't very precise, so increase it a bit
+            if (bReconstructedSample)
+            {
+                SpecularNeighborhood.Extent *= 2.0f;
+            }
+            
+#ifdef LOBE_CONFIDENCE
+
+            float2 historyUV = LightingHistory.ScreenUV;
+            uint2 historyCoord = uint2(historyUV * currentRes);
+            float4 helpInfo = DecodeNR(_NormalAndRoughness[COORD_TEXTURE2D_X(historyCoord)]);
+            float3 historyDir = helpInfo.xyz;
+            float historyRoughness = helpInfo.w;
+            
+#if LOBE_REFDIR
+            	PositionInputs posInput = GetPositionInput(geometryCoord, invScreenSize, DeviceZ, relative_gpuNonJitteredVP_inverse, GetWorldToViewMatrix(), 0);
+            	float3 viewWS = GetWorldSpaceNormalizeViewDir(posInput.positionWS);
+            	float3 CurrentDir = reflect(-viewWS, WorldNormal);
+            	float t = dot(CurrentDir, historyDir);
+#else
+            	float3 CurrentDir = WorldNormal;
+            	float t = dot(CurrentDir, historyDir);
+#endif
+            
+            float AngleBetweenLobes = acos(min(t + 1.0f / 255.0f, 1.0f));
+            float LobeHalfAngleA = GetSpecularLobeHalfAngle(TopLayerRoughness) + 0.001f;
+            float LobeHalfAngleB = GetSpecularLobeHalfAngle(historyRoughness) + 0.001f;
+            float A1 = 0.0f - LobeHalfAngleA;
+            float A2 = 0.0f + LobeHalfAngleA;
+            float B1 = AngleBetweenLobes - LobeHalfAngleB;
+            float B2 = AngleBetweenLobes + LobeHalfAngleB;
+            
+            float LobeOverlap = max(min(A2, B2) - max(A1, B1), 0.0f);
+            float LobeTotal = 2.0f * (LobeHalfAngleA + LobeHalfAngleB) - LobeOverlap;
+            Confidence *= saturate((LobeOverlap + 0.0001f) / (LobeTotal + 0.0001f));//Lobe Part
+            
+            float ErrorFactor = lerp(0.4f, 1.0f, Confidence);
+            float3 ClampedHistoryLighting = clamp(HistoryLighting, SpecularNeighborhood.Center - ErrorFactor * SpecularNeighborhood.Extent, SpecularNeighborhood.Center + ErrorFactor*SpecularNeighborhood.Extent);
+		    // Speedup accumulation if history is far away from the current neighborhood
+            float NormalizedDistanceToNeighborhood = length(abs(ClampedHistoryLighting - HistoryLighting) / max(SpecularNeighborhood.Extent, 0.1f));
+
+#else
+            float3 ClampedHistoryLighting = clamp(HistoryLighting, SpecularNeighborhood.Center - SpecularNeighborhood.Extent, SpecularNeighborhood.Center + SpecularNeighborhood.Extent);
+		    // Speedup accumulation if history is far away from the current neighborhood
+            float NormalizedDistanceToNeighborhood = length(abs(ClampedHistoryLighting - HistoryLighting) / max(SpecularNeighborhood.Extent, 0.1f));
+            Confidence *= saturate(1.0f - NormalizedDistanceToNeighborhood);
+#endif//LOBE
+            
+            
+		    // #lumen_todo: figure out how to clamp second moment without breaking temporal variance accumulation
+            LightingHistory.Specular = LumenYCoCgToRGB(ClampedHistoryLighting);
+            //LightingHistory.Specular = LumenYCoCgToRGB(HistoryLighting);
+
+
+            
+            // Speedup accumulation if preferred history isn't available
+            if (bPreferredHistoryFailed)
+            {
+                Confidence = 0.0f;
+            }
+            
+            // Blend a bit of history even when we have low confidence in order to smoothen transitions
+            Confidence = 0.75f * Confidence + 0.25f;
+            _ConfidenceRW[COORD_TEXTURE2D_X(currentCoord)] = float4(Confidence,1.0,1.0,1.0);
+	        // Advance the frame counter
+            NumFramesAccumulated = min(NumFramesAccumulated * Confidence + 1.0f, MaxFramesAccumulated);
+
+	        // Blend history with new samples
+	        // Samples which weren't traced this frame and come from spatial interpolation need to rely more on history
+	        // This way over N frames things converge into a properly upscaled result
+            float Alpha = 1.0f / (NumFramesAccumulated + (bReconstructedSample ? 4.0f : 0.0f));
+            _AlphaRW[COORD_TEXTURE2D_X(currentCoord)] = float4(Alpha,Alpha,Alpha,1.0);
+            
+            
+            //=====================Delete In DoBuild End==========================
+            
+            SpecularLighting = lerp(LightingHistory.Specular, SpecularLighting, Alpha);
+            SpecularSecondMoment = lerp(LightingHistory.SpecularSecondMoment, SpecularSecondMoment, Alpha);
+#ifndef ENABLE_REFLECTION_MERGE
+            BlendParam = lerp(BlendParamsAccumulated, BlendParam, Alpha);
+#endif
+            
+        
+        }
+    }
+    
+    SpecularLighting = max(SpecularLighting, 0.0f);
+    SpecularSecondMoment = max(SpecularSecondMoment, 0.0f);
+#ifndef ENABLE_REFLECTION_MERGE
+    BlendParam = max(BlendParam, 0.0f);
+#endif
+
+    
+    _SpecularAndSecondMomentBufferRW[COORD_TEXTURE2D_X(currentCoord)] = float4(DenoiserSpaceToRGB(SpecularLighting), SpecularSecondMoment);
+    _NumFramesAccumulatedBufferRW[COORD_TEXTURE2D_X(currentCoord)] = NumFramesAccumulated;
+#ifndef ENABLE_REFLECTION_MERGE
+    _BlendParamsBufferRW[COORD_TEXTURE2D_X(currentCoord)] = BlendParam;
+#endif
+    
+}
+
+RW_TEXTURE2D_X(float4, _CurrentColorBufferRW);
+TEXTURE2D_X(_CurrentNumFramesAccumulatedBuffer);
+RW_TEXTURE2D_X(float4, _HistoryColorBufferRW);
+RW_TEXTURE2D_X(float, _HistoryDepthBufferRW);
+RW_TEXTURE2D_X(float, _HistoryNumFramesAccumulatedBufferRW);
+//add
+TEXTURE2D_X(_CameraColorTexture);
+RW_TEXTURE2D_X(float4, _HistoryCameraColorTextureRW);
+
+[numthreads(REFLECTION_FILTER_TILE_SIZE, REFLECTION_FILTER_TILE_SIZE, 1)]
+void CopyHistory_UE(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    
+    
+    const uint2 currentCoord = dispatchThreadId.xy;
+    float2 currentInvRes = _ScreenSize.zw * _DownSampleFactor;
+    const uint2 currentRes = _ScreenSize / _DownSampleFactor;
+    
+    float2 currentUV = float2(float2(currentCoord) + float2(0.5, 0.5)) * currentInvRes;
+    float2 invScreenSize = _ScreenSize.zw;
+    
+    if (any(currentCoord.xy > uint2(currentRes.xy)))
+        return; // Out of bounds, discard
+    
+    uint2 geometryCoord = currentCoord;
+    float3 WorldNormal;
+    float TopLayerRoughness;
+    float roughness;
+    float DeviceZ = 0;
+    TransparentData(DeviceZ, WorldNormal, TopLayerRoughness, geometryCoord);
+#ifdef LOBE_CONFIDENCE
+#if LOBE_REFDIR
+    	PositionInputs posInput = GetPositionInput(geometryCoord, invScreenSize, DeviceZ, relative_gpuNonJitteredVP_inverse, GetWorldToViewMatrix(), 0);
+    	float3 viewWS = GetWorldSpaceNormalizeViewDir(posInput.positionWS);
+    	float3 ReflectDir = reflect(-viewWS, WorldNormal);
+    	_NormalAndRoughness[COORD_TEXTURE2D_X(currentCoord)] = EncodeNR(float4(ReflectDir, TopLayerRoughness));
+#else
+    	_NormalAndRoughness[COORD_TEXTURE2D_X(currentCoord)] = EncodeNR(float4(WorldNormal, TopLayerRoughness));
+#endif
+#endif
+    
+    
+    float4 currentColor = LOAD_TEXTURE2D_X(_CurrentColorBufferRW, currentCoord);
+    //add
+    float4 currentAlbedo = LOAD_TEXTURE2D_X(_CameraColorTexture, currentCoord);
+    _HistoryCameraColorTextureRW[COORD_TEXTURE2D_X(currentCoord)] = currentAlbedo;
+    
+    _HistoryColorBufferRW[COORD_TEXTURE2D_X(currentCoord)] = currentColor;
+    
+    _HistoryDepthBufferRW[COORD_TEXTURE2D_X(currentCoord)] = DeviceZ;
+    
+#ifdef ENABLE_TAA_MATID
+    _HistoryMatIDRW[COORD_TEXTURE2D_X(currentCoord)] = LOAD_TEXTURE2D_X(_GBuffer1, geometryCoord).w;
+#endif
+    
+    _HistoryNumFramesAccumulatedBufferRW[COORD_TEXTURE2D_X(currentCoord)] = LOAD_TEXTURE2D_X(_CurrentNumFramesAccumulatedBuffer, currentCoord);
+
+    float blendParam = 1;
+    _CurrentColorBufferRW[COORD_TEXTURE2D_X(currentCoord)] = float4(currentColor.xyz, blendParam);
+    
+}
+
+int _DenoiserFilterRadius;
+float _RoughnessBasedDenoising;
+int _SampleLevel;
+TEXTURE2D(_ReflectionFilterMapping);
+
+
+
+[numthreads(REFLECTION_FILTER_TILE_SIZE, REFLECTION_FILTER_TILE_SIZE, 1)]
+void BilateralFilter_FR_GGX_UE(uint3 dispatchThreadId : SV_DispatchThreadID, uint2 groupThreadId : SV_GroupThreadID, uint2 groupId : SV_GroupID)
+{
+    
+    // Fetch the current pixel coordinate
+    const uint2 currentCoord = dispatchThreadId.xy;
+    float2 currentInvRes = _ScreenSize.zw * _DownSampleFactor;
+    const uint2 currentRes = _ScreenSize / _DownSampleFactor;
+    float2 currentUV = float2(float2(currentCoord) + float2(0.5, 0.5)) * currentInvRes;
+    uint2 geometryCoord = currentCoord;
+    //uint2 temp[4] = { uint2(0, 0), uint2(1, 0), uint2(0, 1), uint2(1, 1) };
+    //geometryCoord = geometryCoord - temp[_ReflectionsStateFrameInd_SpecularLightingAndSecondMomentBufferexMod8 / 2];
+    
+    float4 dirGenInfo = LOAD_TEXTURE2D_X(_RaytracingDirectionBuffer, currentCoord);
+
+    float4 CenterSpecularLightingAndSecondMoment = LOAD_TEXTURE2D_X(_SpecularLightingAndSecondMomentBuffer, currentCoord);
+    
+    if (dirGenInfo.w == 0.0f)
+    {
+        _SpecularLightingBufferRW[COORD_TEXTURE2D_X(currentCoord)] = CenterSpecularLightingAndSecondMoment;
+#ifndef ENABLE_REFLECTION_MERGE
+        float CenterBlendParamSum = LOAD_TEXTURE2D_X(_BlendParamsBuffer, currentCoord);
+        _BlendParamsBufferRW[COORD_TEXTURE2D_X(currentCoord)] = CenterBlendParamSum;
+#endif
+        return;
+    }
+    
+    CenterSpecularLightingAndSecondMoment = RGBAToDenoiserSpace(CenterSpecularLightingAndSecondMoment);
+
+#ifndef ENABLE_REFLECTION_MERGE
+    float CenterBlendParamSum = LOAD_TEXTURE2D_X(_BlendParamsBuffer, currentCoord);
+    _BlendParamsBufferRW[COORD_TEXTURE2D_X(currentCoord)] = CenterBlendParamSum;
+#endif
+
+    if (!IsLightingValidForDenoiser(CenterSpecularLightingAndSecondMoment.xyz))
+    {
+        _SpecularLightingBufferRW[COORD_TEXTURE2D_X(currentCoord)] = 0;
+#ifndef ENABLE_REFLECTION_MERGE
+        _BlendParamsBufferRW[COORD_TEXTURE2D_X(currentCoord)] = 0;
+#endif
+        return;
+    }
+
+    float CenterSpecularStdDev = sqrt(max(CenterSpecularLightingAndSecondMoment.w - Pow2(Luminance(CenterSpecularLightingAndSecondMoment.xyz)), 0.0f));
+    
+    //Transparent
+    float3 WorldNormal;
+    float TopLayerRoughness;
+    float DeviceZ = 0;
+    TransparentData(DeviceZ, WorldNormal, TopLayerRoughness, geometryCoord);
+    
+    PositionInputs posInputs = GetPositionInput(geometryCoord, _ScreenSize.zw, DeviceZ, relative_gpuNonJitteredVP_inverse, GetWorldToViewMatrix());
+    float3 PositionWS = posInputs.positionWS;
+    
+    float DisocclusionFactor = 0.0f;
+    float NumFramesAccumulated = LOAD_TEXTURE2D_X(_NumFramesAccumulatedBuffer, currentCoord);
+    const uint MaxFramesAccumulated = GetMaxFramesAccumulated(_TemporalMaxFramesAccumulated, TopLayerRoughness);
+    if (MaxFramesAccumulated > 1)
+    {
+        DisocclusionFactor = NumFramesAccumulated > 1 ? 0.0f : 1.0f;
+    }
+    
+    float3 SpecularLightingSum = TonemapLighting(CenterSpecularLightingAndSecondMoment.xyz, DisocclusionFactor);
+    float SpecularLightingWeightSum = 1.0f;
+
+    float KernelRadiusInPixels = _SpatialFilterKernelRadius * saturate(TopLayerRoughness * 8.0f) / _DownSampleFactor;
+    uint NumSamples = _SpatialFilterNumSamples;
+   
+    uint2 RandomSeed = Rand3DPCG16(int3(currentCoord, _ReflectionsStateFrameIndexMod8)).xy;
+    
+    float3 TranslatedWorldPosition = (PositionWS) * UNITY_TO_UE_COORD_UNITS_TRANS;
+    float4 ScenePlane = float4(WorldNormal, dot(TranslatedWorldPosition, WorldNormal));
+
+    float MinStdDev = 0.1f;
+    
+    
+#ifdef ENABLE_REFLECTION_MATID
+	uint curMatID = 0;
+    curMatID = UnpackMatID(LOAD_TEXTURE2D_X(_ReflectionMatID, currentCoord));
+#endif
+    
+    //_Debug[COORD_TEXTURE2D_X(currentCoord)] = float4(KernelRadiusInPixels, NumSamples, TAAConfidence,1.0f);
+    if (KernelRadiusInPixels > 1.0f && (CenterSpecularStdDev > MinStdDev || DisocclusionFactor > 0.0f))
+    {
+        const float LobeHalfAngle = GetSpecularLobeHalfAngle(TopLayerRoughness) * lerp(1.0f, 2.0f, DisocclusionFactor);
+
+        for (uint NeighborIndex = 0; NeighborIndex < NumSamples; ++NeighborIndex)
+        {
+            float2 NeighborOffsetInRect = Hammersley16(NeighborIndex, NumSamples, RandomSeed);
+            float2 NeighborOffset = UniformSampleDiskConcentric(NeighborOffsetInRect) * KernelRadiusInPixels * (1.0 + NeighborIndex) / NumSamples;
+            float2 NeighborUV = ((float2) currentCoord + NeighborOffset + float2(0.5f, 0.5f)) * currentInvRes;
+            int2 NeighborCoord = NeighborUV * currentRes;
+            uint2 NeighborGeometryCoord = NeighborUV * _ScreenSize.xy;
+
+            if (all((NeighborCoord >= float2(0, 0)) && (NeighborCoord < currentRes))) //<  or  <=  //TODO
+            {
+                
+                //MatID   _ReflectionMatID
+                float MatIDWeight = 1.0f;
+#ifdef ENABLE_REFLECTION_MATID
+                uint NeighborMatID = UnpackMatID(LOAD_TEXTURE2D_X(_ReflectionMatID, NeighborCoord));
+                if (curMatID != NeighborMatID)
+                {
+                    MatIDWeight = 0.0f;
+                    continue;
+                }
+#endif
+                
+                //Transparent
+                float3 NeighborWorldNormal;
+                float NeighborTopLayerRoughness;
+                float NeighborDeviceZ = 0;
+                TransparentData(NeighborDeviceZ, NeighborWorldNormal, TopLayerRoughness, NeighborGeometryCoord);
+                if (NeighborDeviceZ == 0)
+                    continue;
+                PositionInputs NeighborposInputs = GetPositionInput(NeighborGeometryCoord, _ScreenSize.zw, NeighborDeviceZ, relative_gpuNonJitteredVP_inverse, GetWorldToViewMatrix());
+                float3 NeighborPositionWS = NeighborposInputs.positionWS;
+                
+	            // Depth weight    
+                const float3 NeighborTranslatedWorldPosition = (NeighborPositionWS) * UNITY_TO_UE_COORD_UNITS_TRANS;
+                float PlaneDistance = abs(dot(float4(NeighborTranslatedWorldPosition, -1), ScenePlane));
+                float RelativeDepthDifference = PlaneDistance / (ConvertFromDeviceZ(DeviceZ));
+                float SpatialFilterDepthWeightScale = 1.0f; //TODO
+                float DepthWeight = exp2(-SpatialFilterDepthWeightScale * (RelativeDepthDifference * RelativeDepthDifference));
+
+	            // Normal weight
+                float AngleBetweenNormals = acosFast(saturate(dot(ScenePlane.xyz, NeighborWorldNormal)));
+                float NormalWeight = 1.0f - saturate(AngleBetweenNormals / (LobeHalfAngle + 0.01f));
+                float3 NeighborSpecularLighting = RGBToDenoiserSpace(LOAD_TEXTURE2D_X(_SpecularLightingAndSecondMomentBuffer, NeighborCoord).xyz); //RGBToDenoiserSpace
+                if (IsLightingValidForDenoiser(NeighborSpecularLighting))
+                {
+                    float LuminanceDelta = abs(Luminance(CenterSpecularLightingAndSecondMoment.xyz) - Luminance(NeighborSpecularLighting));
+                    float LuminanceWeight = exp2(-LuminanceDelta / max(CenterSpecularStdDev, 0.001f));
+
+                    LuminanceWeight = lerp(LuminanceWeight, 1.0f, DisocclusionFactor);
+
+                    const float SpecularNeighborWeight = MatIDWeight * DepthWeight * NormalWeight * LuminanceWeight;
+                    SpecularLightingSum += TonemapLighting(NeighborSpecularLighting, DisocclusionFactor) * SpecularNeighborWeight;
+                    SpecularLightingWeightSum += SpecularNeighborWeight;
+                
+#ifndef ENABLE_REFLECTION_MERGE
+                    float NeighborBlendParam = LOAD_TEXTURE2D_X(_BlendParamsBuffer, NeighborCoord);
+                    CenterBlendParamSum += NeighborBlendParam * SpecularNeighborWeight;
+#endif
+                }
+            }
+        }
+    }
+
+    float3 SpecularLighting = InverseTonemapLighting(SpecularLightingSum / SpecularLightingWeightSum, DisocclusionFactor);
+#ifndef ENABLE_REFLECTION_MERGE
+    float BlendParam = CenterBlendParamSum / SpecularLightingWeightSum;
+#endif
+    _SpecularLightingBufferRW[COORD_TEXTURE2D_X(currentCoord)] = float4(DenoiserSpaceToRGB(SpecularLighting), CenterSpecularLightingAndSecondMoment.w);
+#ifndef ENABLE_REFLECTION_MERGE
+    _BlendParamsBufferRW[COORD_TEXTURE2D_X(currentCoord)] = BlendParam;
+#endif
+
+}
+
+
+[numthreads(REFLECTION_FILTER_TILE_SIZE, REFLECTION_FILTER_TILE_SIZE, 1)]
+void SuperSample(uint3 dispatchThreadId : SV_DispatchThreadID, uint2 groupThreadId : SV_GroupThreadID, uint2 groupId : SV_GroupID)
+{
+    const uint2 highResCoord = dispatchThreadId.xy;
+    
+    if (any(highResCoord >= (uint2) _ScreenSize.xy))
+        return;
+    
+    if (_DownSampleFactor == 1)
+    {
+        _HighResResult[COORD_TEXTURE2D_X(highResCoord)] = _LowResResult[COORD_TEXTURE2D_X(highResCoord)];
+        return;
+    }
+    
+}
+
+//add
+// OUtput Texture
+RW_TEXTURE2D_X(float,_SpatioMaskRW);
+RW_TEXTURE2D_X(float4, _TemporalMaskRW);
+// 时间测量缓冲区
+//RWStructuredBuffer<uint2> _TimestampBuffer;
+
+// Input Parameters
+float _AlbedoWeight;
+float _DepthWeight;
+float _NormalWeight;
+float _ThresholdK;
+float _PositionLimitSquared;
+float _NormalLimitSquared;
+//Input Texture
+//TEXTURE2D_X(_CameraColorTexture);
+TEXTURE2D_X(_HistoryAlbedo);
+TEXTURE2D_X(_HistoryDepth);
+
+float ComputeSpatialMask(int2 pos)
+{
+    // 计算各通道梯度
+    float3 albedoGrad = 0;
+    float depthGrad = 0;
+    float3 normalGrad = 0;
+    
+    // 使用中心差分计算梯度
+    float3 albedoCenter = LOAD_TEXTURE2D_X(_CameraColorTexture, pos).rgb;
+    float3 albedoRight = LOAD_TEXTURE2D_X(_CameraColorTexture, pos + int2(1, 0)).rgb;
+    float3 albedoLeft = LOAD_TEXTURE2D_X(_CameraColorTexture, pos - int2(1, 0)).rgb;
+    float3 albedoUp = LOAD_TEXTURE2D_X(_CameraColorTexture, pos + int2(0, 1)).rgb;
+    float3 albedoDown = LOAD_TEXTURE2D_X(_CameraColorTexture, pos - int2(0, 1)).rgb;
+    
+    albedoGrad = sqrt(pow(albedoRight - albedoLeft, 2) + pow(albedoUp - albedoDown, 2));
+    
+    float depthCenter = LOAD_TEXTURE2D_X(_DepthTexture, pos).r;
+    float depthRight = LOAD_TEXTURE2D_X(_DepthTexture, pos + int2(1, 0)).r;
+    float depthLeft = LOAD_TEXTURE2D_X(_DepthTexture, pos - int2(1, 0)).r;
+    float depthUp = LOAD_TEXTURE2D_X(_DepthTexture, pos + int2(0, 1)).r;
+    float depthDown = LOAD_TEXTURE2D_X(_DepthTexture, pos - int2(0, 1)).r;
+    
+    depthGrad = sqrt(pow(depthRight - depthLeft, 2) + pow(depthUp - depthDown, 2));
+    
+    float3 normalCenter = LOAD_TEXTURE2D_X(_NormalBufferTexture, pos).rgb;
+    float3 normalRight = LOAD_TEXTURE2D_X(_NormalBufferTexture, pos + int2(1, 0)).rgb;
+    float3 normalLeft = LOAD_TEXTURE2D_X(_NormalBufferTexture, pos - int2(1, 0)).rgb;
+    float3 normalUp = LOAD_TEXTURE2D_X(_NormalBufferTexture, pos + int2(0, 1)).rgb;
+    float3 normalDown = LOAD_TEXTURE2D_X(_NormalBufferTexture, pos - int2(0, 1)).rgb;
+    
+    normalGrad = sqrt(pow(normalRight - normalLeft, 2) + pow(normalUp - normalDown, 2));
+    
+    // 加权融合
+    /*return _AlbedoWeight * length(albedoGrad) +
+           _DepthWeight * depthGrad +
+           _NormalWeight * length(normalGrad);*/
+    return _AlbedoWeight * length(albedoGrad) +
+           _DepthWeight * depthGrad;
+}
+
+// 时间掩码计算函数
+float3 ComputeTemporalMask(int2 currentPos, float2 motionVector)
+{
+    // 应用运动向量warp
+    int2 prevPos = int2(currentPos + motionVector + 0.5);
+    
+    // 边界检查
+    if (prevPos.x < 0 || prevPos.y < 0 || 
+        prevPos.x >= _ScreenSize.x || prevPos.y >= _ScreenSize.y)
+        return 1.0;
+    
+    // 获取当前帧数据
+    float3 currentAlbedo = LOAD_TEXTURE2D_X(_CameraColorTexture, currentPos).rgb;
+    float currentDepth = LOAD_TEXTURE2D_X(_DepthTexture, currentPos).r;
+    float3 currentNormal = LOAD_TEXTURE2D_X(_NormalBufferTexture, currentPos).rgb;
+    
+    // 获取历史帧数据
+    float3 prevAlbedo = LOAD_TEXTURE2D_X(_HistoryAlbedo, prevPos).rgb;
+    float prevDepth = LOAD_TEXTURE2D_X(_HistoryDepth, prevPos).r;
+    float3 prevNormal = LOAD_TEXTURE2D_X(_HistoryNormalTexture, prevPos).rgb;
+    
+    // 计算差异
+    float3 albedoDiff = abs(currentAlbedo - prevAlbedo);
+    float depthDiff = abs(currentDepth - prevDepth);
+    float normalDiff = (1.0 - dot(currentNormal, prevNormal)) / 2;
+    
+    return normalDiff;
+}
+
+
+[numthreads(REFLECTION_FILTER_TILE_SIZE, REFLECTION_FILTER_TILE_SIZE, 1)]
+void ComputeSpatioTemporalMask(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    const uint2 pos = dispatchThreadId.xy;
+    float SpatipThresholdK = 0.1;
+    
+    // 开始时间戳（第一个线程记录）
+    /*if (all(dispatchThreadId.xy == uint2(0, 0)))
+    {
+        _TimestampBuffer[0] = uint2(clock(), 0);
+    }
+    
+    GroupMemoryBarrierWithGroupSync();
+    */
+    
+    // 获取运动向量
+    float2 motionVector = 0;
+    DecodeMotionVector(LOAD_TEXTURE2D_X(_CameraMotionVectorsTexture, pos), motionVector);
+    
+    // 计算空间掩码
+    float spatialMask = ComputeSpatialMask(pos);
+    
+    // 计算时间掩码
+    float3 temporalMask = ComputeTemporalMask(pos, motionVector);
+    
+    
+    // 应用自适应阈值
+    _SpatioMaskRW[COORD_TEXTURE2D_X(pos)] = spatialMask > SpatipThresholdK ? 1.0 : 0.0;
+    _TemporalMaskRW[COORD_TEXTURE2D_X(pos)] = float4(temporalMask,1.0);
+    //_SpatioTemporalMask[COORD_TEXTURE2D_X(pos)] = combinedMask > 0.1 ? 1.0 : 0.0;
+    
+    // 结束时间戳（最后一个线程记录）
+    /*if (all(dispatchThreadId.xy == uint2(0, 0)))
+    {
+        _TimestampBuffer[1] = uint2(asuint(clock()), 0);
+    }*/
+}
+
+/*[numthreads(1, 1, 1)]
+void ClearTimestampBuffer(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    _TimestampBuffer[0] = uint2(0, 0);
+    _TimestampBuffer[1] = uint2(0, 0);
+}*/
+
